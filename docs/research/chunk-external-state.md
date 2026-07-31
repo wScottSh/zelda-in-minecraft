@@ -18,10 +18,13 @@ Java Edition, current modded versions (~1.21.x), server stopped.
 **Per-chunk rollback is cheap for a purpose-built build canvas and expensive for a vanilla-worldgen world.**
 The difference is one world-creation decision, and it cannot be made later.
 
-- **Cheap tier (solved by a small tool):** light and POI are the only chunk-external state that is fully
-  derivable from blocks, and the engine rebuilds both from a single flag — `isLightOn = 0` and POI
-  `Valid = 0`. Entities are not derivable but are cleanly separable: revert `region/` + `entities/` + `poi/`
-  for a chunk coordinate as one atomic unit.
+- **Cheap tier (solved by a small tool the project must write):** light, heightmaps and POI are fully
+  derivable from blocks, and the engine rebuilds each from a deleted tag — strip `isLightOn` (plus
+  `starlight.light_version`) on the chunk **and its 8 neighbours**, delete `Heightmaps`, set POI
+  `Valid = 0`. Entities are not derivable but are cleanly separable: revert
+  `region/` + `entities/` + `poi/` (+ any `c.<x>.<z>.mcc` sidecar) as one atomic unit. **No existing tool
+  does this** — MCASelector, Chunky and vanilla all lack a relight, and Paper's `/paper fixlight` is off the
+  table per issue #1.
 - **Expensive tier (no repair exists):** structure references and worldgen `features` spill. Features write
   into a 3×3 chunk neighbourhood; structure membership is a graph spanning up to 8 chunks; a `full` chunk
   never re-runs either stage; and nothing in vanilla or the tooling ecosystem rebuilds structure references.
@@ -76,14 +79,37 @@ table in the first two sectors. When a chunk grows, "the system searches for seq
 insufficient contiguous space exists, the chunk appends to file end"
 ([Region file format](https://minecraft.wiki/w/Region_file_format)).
 
+`RegionFile.writeChunk` does, unconditionally, on every single-chunk write:
+
+```java
+o = this.sectors.allocate(n);                  // fresh allocation, may land anywhere
+this.channel.write(buf, (long)(o * 4096));
+this.sectorData.put(i, this.packSectorData(o, n));
+this.saveTimes.put(i, getEpochTimeSeconds());  // wall-clock!
+this.writeHeader();                            // rewrites BOTH 4 KiB header sectors
+if (k != 0) this.sectors.free(k, l);           // old sectors freed AFTER allocation
+```
+
 Consequences for the Git representation:
 
-- Rewriting *one* chunk can relocate sectors and rewrite the location table, so the `.mca` file's bytes
-  change far beyond the edited chunk. A `.mca` file committed as a binary blob will therefore produce a
-  whole-file diff for a one-chunk change, and cherry-picking one chunk out of it is not a Git operation at
-  all — it is a custom merge driver.
-- Chunk payloads are zlib-compressed by default, so even a byte-identical chunk can serialize differently.
-- The timestamp table changes on every write regardless of content.
+- **Every single-chunk write rewrites the 8 KiB header** and stamps wall-clock seconds into the timestamp
+  table. Even a byte-identical chunk payload produces a non-deterministic 8 KiB diff. There is no way to get
+  a stable region file out of a running server.
+- **Sectors are reallocated, not patched in place**, and because `free()` happens *after* `allocate()`, even
+  a same-size rewrite can land at a new offset. A one-chunk edit becomes a large binary insert/delete.
+- **Chunk payloads are zlib-compressed by default (type 2)**, and zlib output is not byte-stable across
+  library or level changes — two logically identical chunks can serialize to different bytes. The format
+  also supports uncompressed (type 3) and LZ4 (type 4); a server setting of
+  `region-file-compression=none` would make blobs meaningful and delta-compressible. *(Inference from the
+  format, not a documented recommendation.)*
+- **Oversized chunks escape the region file entirely.** When a payload needs ≥ 256 sectors it is written to
+  a sidecar `c.<x>.<z>.mcc` file and the in-region entry becomes a 1-sector stub with the compression id
+  OR-ed with 128 — "compression types ≥ 128 store data externally in `c.x.z.mcc` files"
+  ([Region file format](https://minecraft.wiki/w/Region_file_format)).
+  **A cherry-pick tool that does not handle `.mcc` will revert the stub and keep HEAD's payload, or the
+  reverse.** Class: **crash or gross visible corruption**. Bulk-imported schematic chunks with huge palettes
+  are exactly the chunks most likely to exceed 1 MiB, so this project is more exposed to it than a normal
+  world.
 
 **This is the single strongest argument for exploding chunks into per-chunk files in the repo and treating
 `.mca` as a build artifact, not the stored form.** Per-chunk rollback is only "a cherry-pick" if the unit
@@ -110,21 +136,65 @@ remains unchanged. When it spreads horizontally or upwards, it reduces its level
 **The flood fill does not stop at chunk borders.** That is precisely the coupling: a torch one block inside
 chunk A writes light values into chunk B, and both chunks store their own half of the result.
 
+Two encoding subtleties that a diff/patch tool must respect:
+
+- **Omission is meaningful, and does not mean darkness.** The serializer emits a nibble array only if it is
+  non-null and initialized. Per the wiki: "If the sky light data for a section is omitted you should look at
+  the light data of the section directly above it… If there is no section above the current one… should be
+  set as completely bright (`0xF`)" ([Chunk format](https://minecraft.wiki/w/Chunk_format)). A tool that
+  treats an absent `SkyLight` as zero produces **visible corruption**.
+- **Light sections extend one section above and below the block sections.** `ChunkSerializer.writeChunk`
+  iterates the light provider's bottom..top range, which is wider than `sections[]`; the extra compounds
+  carry only `Y` plus light. The wiki confirms: "There might be an additional section at the top and or
+  bottom of the world used to store light."
+
 ### What breaks
 
 A reverted chunk's stored `BlockLight`/`SkyLight` describes a world that no longer exists at its borders.
-The engine **trusts stored light when `isLightOn` is set** — it does not verify it against neighbours, which
-is why the game gates lighting on neighbour availability in the first place: chunk lighting is performed only
-once all adjacent chunks are loaded, so that propagation spreads into neighbours correctly and avoids visual
-errors ([Starlight](https://github.com/PaperMC/Starlight)).
+**The engine trusts stored light and never validates it.** There is no compare-with-neighbour, no checksum,
+no seam scan anywhere on the load path — only two modes, trust or recompute.
+
+The exact gate, from `ChunkGenerating` and `ServerLightingProvider` (Yarn-mapped 1.21.1):
+
+```java
+private static boolean isLightOn(Chunk chunk) {
+    return chunk.getStatus().isAtLeast(ChunkStatus.LIGHT) && chunk.isLightOn();
+}
+// ServerLightingProvider.light(chunk, excludeBlocks):
+chunk.setLightOn(false);
+enqueue(..., PRE_UPDATE, () -> { if (!excludeBlocks) { super.propagateLight(chunkPos); } });
+return supplyAsync(() -> { chunk.setLightOn(true); return chunk; }, POST_UPDATE);
+```
+
+- `isLightOn` true **and** `Status ≥ minecraft:light` → `propagateLight` is **skipped entirely**; the stored
+  nibbles are adopted verbatim, then `setLightOn(true)` runs again — **so the lie is re-saved as truth and
+  becomes permanent.**
+- `isLightOn` absent/false, **or** `Status < minecraft:light` → full recompute of that column.
+
+Note that vanilla writes the tag **only when true** — there is no `isLightOn: 0` in vanilla output, the tag
+is simply absent. So "strip the tag" and "set it to 0" are equivalent instructions, and a tool must test for
+*presence*, not value.
+
+Relight is neighbour-dependent by declaration: both the generation and loading pipelines declare
+`.then(LIGHT, b -> b.dependsOn(INITIALIZE_LIGHT, 1).task(ChunkGenerating::light))` — **radius 1**. And
+`ChunkSkyLightProvider.propagateLight(ChunkPos)` explicitly reads the four cardinal neighbours' `ChunkSkyLight`
+objects, falling back to an **empty default** when one is missing. Relighting a chunk in isolation yields a
+wrong answer at its borders.
+
+**The asymmetry that makes this permanent:** reverting chunk C does not mark C's neighbours dirty. Neighbour
+N still has `isLightOn` set and will never re-propagate, so light that used to spill from C into N is frozen
+at the HEAD value while C's blocks are the old ones. The seam survives restarts forever.
 
 | Case | Effect | Class |
 | --- | --- | --- |
 | Reverted chunk had a light source that HEAD-neighbours no longer illuminate (or vice versa) | Hard-edged light/dark seam exactly on the chunk boundary; phantom lit or unlit columns | **visible corruption** |
 | Sky light differs because the neighbour's terrain height changed | Dark patches under open sky, lit patches under a roof | **visible corruption** |
-| Either of the above, unrepaired | Hostile mobs spawn (or fail to spawn) according to the *stored* light values, not the light the player sees | **silent corruption** — the gameplay consequence of the visible bug |
+| Either of the above, unrepaired | Hostile mobs spawn (or fail to spawn) according to the *stored* light values | **silent corruption** — the gameplay consequence of the visible bug |
+| Revert blocks but keep HEAD's light (or vice versa) | Whole-chunk mismatch, not just borders | **visible corruption**, worse |
+| Malformed / short `BlockLight` array (≠ 2048 bytes) | `new ChunkNibbleArray(byte[])` asserts on length; propagates as a chunk-load failure | **crash** ("Updated chunk" crash report) |
 
-No crash. Light desync is the most benign failure in this document.
+Light desync is otherwise the most benign failure in this document — but note the last row: a Git merge or
+patch tool that truncates a nibble array turns a cosmetic problem into a hard one.
 
 ### Repair — and this one is genuinely cheap
 
@@ -135,25 +205,67 @@ chunk as unlit and recompute it on next load. Vanilla has done a wholesale versi
 light is now re-calculated the first time a world saved in a previous version is opened" (1.14.2-pre4,
 [Light](https://minecraft.wiki/w/Light)).
 
-Starlight — the light engine used by Paper and, via Moonrise, widely on Fabric — makes the mechanism
-explicit and documents the interop contract. It "modifies how light data is stored on disk", distinguishing
-uninitialized from absent skylight sections (which vanilla conflates), and it "avoids propagating light into
-chunks not marked as lit". On save it "marks them as 'unlit' and adds its own special tag to track whether a
-chunk is actually lit", so that "lighting will not break going from Starlight to Vanilla or from Vanilla to
-Starlight"
+**Available repairs, ranked:**
+
+| Path | Works? | Needs neighbours? | Note |
+| --- | --- | --- | --- |
+| **Strip `isLightOn` (+ Starlight's version tag) on the reverted chunk *and all 8 neighbours*** | **Yes — this is the correct fix** | Yes: relight reads the 4 cardinal neighbours, and the neighbours' own stored light is equally wrong | The recommended tool behaviour |
+| Also delete `sections[].BlockLight`/`SkyLight` | Belt-and-braces; not required, but shrinks the blob and mirrors Mojang's own `ChunkDeleteIgnoredLightDataFix` | same | — |
+| **Set the chunk's `DataVersion` to `3450`** | **Yes, and it is Mojang-authored:** `ChunkDeleteLightFix` at DataVersion 3451 does `remove("isLightOn")` plus `remove("BlockLight").remove("SkyLight")` on every section | No — DFU is a pure NBT→NBT function | Elegant single-field trick, but it does **not** dirty the neighbours, so you still must handle their side of the seam |
+| `/paper fixlight` | Yes on Paper — triggers full recalculation of loaded chunks ([PaperMC commands](https://docs.papermc.io/paper/reference/commands/)) | loaded by construction | **Not available to this project** — issue #1 rules Paper out |
+| A vanilla relight command | **Does not exist** in 1.21.x. F3+A is client-render-only | — | — |
+| Chunky `relight` | **Does not exist.** Chunky's commands are start/pause/continue/cancel/world/shape/center/radius/worldborder/spawn/corners/pattern/silent/quiet/progress/reload/**trim** ([Chunky wiki](https://github.com/pop4959/Chunky/wiki/Commands)) | — | — |
+| MCASelector "reset light" | **Does not exist as such.** NBT Changer exposes only the pre-1.14 `LightPopulated` name, plus `DeleteSections`, `Status`, `FixStatus`, `DataVersion`, `InhabitedTime`, `PreventRetrogen`, `ForceBlend` — **no `isLightOn`, no `BlockLight`/`SkyLight`** ([NBT Changer](https://github.com/Querz/mcaselector/wiki/NBT-Changer)) | — | Existing tooling will not do this for you |
+
+**Conclusion: the repair is exact and cheap, but no off-the-shelf tool performs it.** This project must write
+it — roughly twenty lines against an NBT library.
+
+### Starlight / Moonrise — it matters, and it changes the tag test
+
+Starlight (Paper) and its Fabric descendant Moonrise replace the light engine and the on-disk light contract.
+From [Moonrise `SaveUtil.java`](https://github.com/Tuinity/Moonrise/blob/HEAD/src/main/java/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java) /
+[Starlight `SaveUtil.java`](https://github.com/PaperMC/Starlight/blob/fabric/src/main/java/ca/spottedleaf/starlight/common/util/SaveUtil.java):
+
+```java
+public static final int    STARLIGHT_LIGHT_VERSION = 10;   // Starlight-fabric was 9
+public static final String BLOCKLIGHT_STATE_TAG    = "starlight.blocklight_state";  // per-section int
+public static final String SKYLIGHT_STATE_TAG      = "starlight.skylight_state";    // per-section int
+public static final String STARLIGHT_VERSION_TAG   = "starlight.light_version";     // root int
+```
+
+Save side — the load-bearing detail:
+
+```java
+boolean lit = chunk.isLightCorrect() || !(world instanceof ServerLevel);
+if (lit) { tag.putBoolean("isLightOn", false); }   // deliberately writes FALSE
+if (lit) { tag.putInt(STARLIGHT_VERSION_TAG, STARLIGHT_LIGHT_VERSION); }
+```
+
+with the source comment: *"for compatibility we store chunks as unlit so vanilla is forced to re-light them
+if it encounters our data."* Load side tests **presence, not truth**:
+
+```java
+boolean lit = tag.get("isLightOn") != null
+           && tag.getIntOr(STARLIGHT_VERSION_TAG, -1) == STARLIGHT_LIGHT_VERSION;
+```
+
+This is confirmed by the mod's own technical document, which states the interop contract plainly: "lighting
+will not break going from Starlight to Vanilla or from Vanilla to Starlight"
 ([Starlight TECHNICAL_DETAILS.md](https://github.com/PaperMC/Starlight/blob/fabric/TECHNICAL_DETAILS.md)).
 
-Two consequences for this project:
+Consequences for this project:
 
-1. **The repair is a one-byte edit per reverted chunk**, requiring no neighbour analysis. Set `isLightOn = 0`
-   (and, if a Starlight-family engine is in use, strip its light tag) on the reverted chunk *and* on its
-   eight neighbours — the neighbours' stored light is equally wrong, and they will not relight themselves.
-2. **Relighting requires the neighbours to be loaded**, which is exactly the guarantee the engine already
-   enforces. So the repair costs a chunk-load cycle, not a world regeneration.
-
-**Not confirmed from a primary source:** the exact tag name Starlight writes (community references call it
-something like `starlight.light_version`); I could not read the constant out of the source. The contract
-above is quoted from the mod's own technical document, which is the part that matters.
+1. **Mixing engines is self-healing but costs a relight.** Vanilla-authored chunk into a Starlight world →
+   no version tag → relight. Starlight-authored chunk into vanilla → `isLightOn: false` → relight. Either
+   way: **nothing** breaks.
+2. **Same-engine reverts are the dangerous case.** Starlight-to-Starlight with a matching `light_version` is
+   trusted exactly like vanilla-to-vanilla. Same permanent seam.
+3. **A version bump silently fixes reverts across it.** Fabric Starlight is `9`, Moonrise is `10`. A chunk
+   cherry-picked across an upgrade that bumps the constant relights automatically.
+4. **`starlight.blocklight_state` / `skylight_state` are per-section ints** encoding nibble-array state. A
+   whole-chunk revert keeps them consistent; a *section-level* merge would not. Parsing is tolerant
+   (`getIntOr(..., 0)`), so **I could not confirm what a contradictory state int does at runtime** — treat
+   as unverified and possibly silent. Another argument for the chunk, not the section, being the unit.
 
 ---
 
@@ -164,17 +276,66 @@ bits per value ... stored in an array of 37 Longs", containing `MOTION_BLOCKING`
 `MOTION_BLOCKING_NO_LEAVES`, `OCEAN_FLOOR`, `OCEAN_FLOOR_WG`, `WORLD_SURFACE`, `WORLD_SURFACE_WG`
 ([Chunk format](https://minecraft.wiki/w/Chunk_format)).
 
-**Heightmaps are a pure function of the chunk's own 16×16 columns.** They are stored inside the chunk and
-revert atomically with it. There is no cross-chunk coupling here at all.
+Values are unsigned offsets from the bottom of the world (the 1.18 conversion added 64 to every value).
 
-- **Class:** **nothing**. A reverted chunk's heightmaps match its reverted blocks, which is correct.
-- **Only failure mode:** if a *neighbour's* `features` pass wrote blocks into this chunk after the old commit
-  (see §3), the restored heightmap is consistent with the restored blocks but the blocks themselves are
-  wrong — the heightmap is a symptom, not the disease.
-- **Repair if ever needed:** derivable from blocks; regenerated whenever the chunk is re-serialized after a
-  block change.
+**Which maps are stored depends on `Status`.** From `ChunkStatus`:
 
-The `_WG` variants are worldgen-only and irrelevant to `full` chunks.
+```java
+private static final EnumSet<Heightmap.Types> PRE_FEATURES  = EnumSet.of(OCEAN_FLOOR_WG, WORLD_SURFACE_WG);
+public  static final EnumSet<Heightmap.Types> POST_FEATURES = EnumSet.of(OCEAN_FLOOR, WORLD_SURFACE,
+                                                                        MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES);
+```
+
+and the serializer writes a map only if the chunk's status includes it. So **a `full` chunk stores exactly
+four**: `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`, `OCEAN_FLOOR`, `WORLD_SURFACE`. The `_WG` variants
+exist only on proto-chunks and are dropped at `carvers`. If a `full` chunk in the repo carries `_WG` maps,
+they came from a non-vanilla writer and vanilla ignores them.
+
+### Self-contained — but only if reverted *with* the blocks
+
+Heightmaps are computed purely from this chunk's own block states (`Heightmap.populateHeightmaps`;
+predicates `NOT_AIR`, `SUFFOCATES`, `blocksMovement() || !getFluidState().isEmpty()`). **No neighbour input
+at all.** So a chunk reverted as a unit has internally consistent heightmaps — this is genuinely the one
+thing that does not break.
+
+**But reading is trusting, and a present-but-wrong map is never validated:**
+
+```java
+for (Heightmap.Type type : chunk.getStatus().getHeightmapTypes()) {
+    if (nbt.contains(type.getName(), LONG_ARRAY)) chunk.setHeightmap(type, nbt.getLongArray(type.getName()));
+    else enumSet.add(type);
+}
+Heightmap.populateHeightmaps(chunk, enumSet);   // only the MISSING ones are recomputed
+```
+
+So any patching scheme that reverts `sections[]` without reverting `Heightmaps` in lockstep — or that
+reverts blocks a neighbour's `features` pass wrote (§3) — leaves a stale map that the engine will believe
+indefinitely.
+
+### What a stale heightmap actually causes
+
+`Heightmap.Type` carries a purpose; `WORLD_SURFACE` and `MOTION_BLOCKING` are `CLIENT`, i.e. also shipped in
+the chunk packet. Consumers:
+
+- **Mob spawning.** `SpawnHelper` picks the spawn column as `chunk.sampleHeightmap(WORLD_SURFACE, x, z) + 1`,
+  and per-entity-type via `SpawnRestriction.getHeightmapType`. `MOTION_BLOCKING_NO_LEAVES` is the
+  pillager-patrol map ([Heightmap](https://minecraft.wiki/w/Heightmap)).
+- **Weather.** Lightning target and precipitation use `getTopPosition(MOTION_BLOCKING, pos)`; surface
+  freeze/snow uses `getTopY(WORLD_SURFACE, x, z)`; lightning-rod triggering compares against `WORLD_SURFACE`
+  (ibid.).
+- **Not sky light.** The sky-light engine uses its own `ChunkSkyLight` structure recomputed from block
+  states, *not* the NBT `Heightmaps`. This usefully narrows the blast radius: a stale heightmap does not
+  corrupt lighting.
+- `/setblock` does not read heightmaps; it updates them via `Heightmap.trackUpdate`.
+
+- **Class: silent corruption.** Mobs spawn or refuse to spawn at the wrong Y, lightning strikes the wrong
+  block, snow and ice form at the wrong level — with **no visual artifact** until something spawns or a
+  storm hits.
+- **Partial self-heal:** `Heightmap.trackUpdate` fixes a column when a block in it changes. Untouched
+  columns stay wrong forever.
+- **Repair: delete the `Heightmaps` compound.** The deserializer recomputes any map it cannot find. Zero
+  cost, no neighbours needed, no risk. **This should be unconditional on every revert.** MCASelector has no
+  heightmap operation, so again this is tooling the project must write.
 
 ---
 
@@ -193,49 +354,90 @@ Every status except `minecraft:full` denotes a **proto-chunk** — a chunk with 
 radius for each status, i.e. how many neighbour chunks must have reached it
 ([ChunkStatus javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/level/chunk/status/ChunkStatus.html)).
 
-**Note the format churn:** the values are namespaced (`minecraft:full`) in current versions; older saves
-wrote bare strings (`full`). Anything this project builds that reads or writes `Status` must tolerate both,
-because the map lists surviving version upgrades as a first-class requirement.
+`liquid_carvers` and `heightmaps` are gone — removed by `RenameChunkStatusFix` at DataVersion **3450**,
+which maps `minecraft:liquid_carvers → minecraft:carvers` and `minecraft:heightmaps → minecraft:spawn`.
+
+**Format churn — pinned by reading the serializer across versions:**
+
+| Version | write expression | value on disk |
+| --- | --- | --- |
+| 1.17.1 – 1.19.4, 23w12a | `putString("Status", status.getName())` | `full` |
+| **1.20.1 onward** | `putString("Status", BuiltInRegistries.CHUNK_STATUS.getKey(status).toString())` | **`minecraft:full`** |
+
+The change landed during 1.20 development, after 23w12a and by 1.20.1. Reading is namespace-tolerant —
+`ChunkStatus.byId` runs the string through `Identifier.tryParse`, so `full` resolves to `minecraft:full`, and
+`RenameChunkStatusFix` normalizes it at DataVersion 3450 anyway.
+
+**But `Registries.CHUNK_STATUS.get(...)` is `@Nullable`.** A `Status` string that is neither a known id nor
+parseable — a typo, an empty string, a value from a future version, a botched merge — yields `null` and
+NPEs in `getChunkType()` on the load path. **Class: crash.** This is the one field where a text-level merge
+artifact is a hard failure rather than a soft one, which matters if the Git representation ever stores chunk
+NBT as text (SNBT/JSON) and lets Git's line-merge touch it.
 
 ### The good news: a `full` chunk is never regenerated
 
-Once a chunk reaches `minecraft:full` it is loaded as a `LevelChunk`, not a `ProtoChunk`, and the generation
-pipeline does not run against it. Replacing a `full` chunk with an *older* `full` chunk therefore triggers
-**no re-generation whatsoever** — the server simply deserializes what is on disk and plays it.
+Three independent mechanisms confirm it:
 
-- **Class on its own:** **nothing**. The state machine will not fight you.
+1. **The chunk type is derived from `Status`, and `full` ⇒ `LEVELCHUNK`**, which is not a `ProtoChunk`:
+   `getChunkType(nbt)` returns `ChunkStatus.byId(nbt.getString("Status")).getChunkType()`, and only the
+   proto-chunk branch of `deserialize` even reads `Status` into the object.
+2. **The load pipeline is a different object from the generation pipeline.** `ChunkGenerationSteps.LOADING`
+   declares literal no-ops (`b -> b`) for `structure_references`, `biomes`, `noise`, `surface`, `carvers`,
+   **`features`** and `spawn`; the only real tasks are `loadStructures`, `initializeLight`, `light`,
+   `convertToFullChunk`. Loading a saved chunk can *never* run `generateFeatures`.
+3. `ChunkStatus.generate` only advances an object that `instanceof ProtoChunk`.
+
+So replacing a `full` chunk with an older `full` chunk is accepted **verbatim, with zero regeneration**. The
+server has no notion that anything happened.
+
+- **Class on its own:** **nothing**. The state machine will not fight you — which is exactly what makes the
+  operation both possible and dangerous.
 
 ### The bad news: earlier stages already wrote across chunk borders, and will not do so again
 
-Two stages of the pipeline are explicitly cross-chunk:
+The dependency window is declared per status. Verbatim from `ChunkGenerationSteps.GENERATION` (1.21.1):
 
-1. **`features`** — "Features are small decorations that can at most write to a 3×3 chunk area centered on
-   the placement chunk"
-   ([Custom world generation](https://minecraft.wiki/w/Custom_world_generation)). Trees, ore veins, vines,
-   lakes, dungeon rooms placed from chunk A can put blocks in chunk B.
-2. **`structure_references`** — `addStructureReferences` "finds all structures that the given chunk
-   intersects, and adds references to their starting chunks to it. A radius of 8 chunks around the given
-   chunk will be searched for structure starts"
-   ([ChunkGenerator javadoc](https://maven.fabricmc.net/docs/yarn-1.21.4+build.1/net/minecraft/world/gen/chunk/ChunkGenerator.html)).
-   See §6.
+```java
+.then(STRUCTURE_REFERENCES, b -> b.dependsOn(STRUCTURE_STARTS, 8).task(::generateStructureReferences))
+.then(BIOMES,               b -> b.dependsOn(STRUCTURE_STARTS, 8).task(::populateBiomes))
+.then(NOISE,                b -> b.dependsOn(STRUCTURE_STARTS, 8).dependsOn(BIOMES, 1).blockStateWriteRadius(0)...)
+.then(SURFACE,              b -> b.dependsOn(STRUCTURE_STARTS, 8).dependsOn(BIOMES, 1).blockStateWriteRadius(0)...)
+.then(CARVERS,              b -> b.dependsOn(STRUCTURE_STARTS, 8).blockStateWriteRadius(0)...)
+.then(FEATURES,             b -> b.dependsOn(STRUCTURE_STARTS, 8).dependsOn(CARVERS, 1).blockStateWriteRadius(1)...)
+.then(LIGHT,                b -> b.dependsOn(INITIALIZE_LIGHT, 1).task(::light))
+```
+
+Pre-1.21 the same information lived as a scalar `range` per status plus a `WorldGenRegion` write radius;
+`ChunkStatus` also carries `public static final int MAX_STRUCTURE_DISTANCE = 8` — that is where the 8 comes
+from.
+
+**`FEATURES` has `blockStateWriteRadius(1)`** — a 3×3 block-write window centred on the chunk being
+decorated. The wiki states the same rule in prose: "Features are small decorations that can at most write to
+a 3×3 chunk area centered on the placement chunk"
+([Custom world generation](https://minecraft.wiki/w/Custom_world_generation)). Trees, ore veins, lakes,
+geodes, vines and ruined-portal blobs routinely spill up to 16 blocks into the 8 neighbours — and
+**vanilla stores no provenance for which chunk authored which block.**
 
 Because a `full` chunk never re-runs these, a revert **cannot** be healed by the generator:
 
 | Case | Effect | Class |
 | --- | --- | --- |
-| Revert a chunk to before a neighbour's `features` pass decorated it | Trees/ore/lakes that visibly straddle the border are cut in half at the seam; the missing half never comes back | **visible corruption** |
-| Revert a chunk that a neighbour later re-decorated | Under `full`, nothing re-runs, so no duplication from the generator itself. (Duplication does arise from block entity contents — §7c — not from worldgen.) | nothing, from worldgen |
+| Revert a chunk to before a neighbour's `features` pass decorated it | Half a tree with its canopy in N and its trunk gone from C; a lake sliced flat at the boundary; a truncated ore vein. The missing half never comes back | **visible corruption**; no automatic repair |
+| Revert a chunk that a neighbour later re-decorated | Under `full`, nothing re-runs — no duplication from the generator itself | nothing, from worldgen |
+| **"Repair" the seam by lowering a neighbour's `Status` below `features`** | `generateFeatures` is not guarded against pre-existing blocks. A second pass with the same seed re-places the same feature onto already-modified terrain; appending features (vines, glow lichen, snow layers, `block_pile`) visibly stack | **duplication** — so duplication is a risk of the *naive repair*, not of the revert |
 | Downgrade a chunk's `Status` by hand to force regeneration | The generator overwrites the chunk from the seed, discarding all human building in it | **catastrophic** — never do this on a build canvas |
+
+**Not confirmed from a primary source:** which features, if any, are idempotent on re-run. Assume none are.
 
 ### Adjacent chunk-local fields
 
 | Field | Meaning | Revert impact |
 | --- | --- | --- |
-| `DataVersion` | "Version of the chunk NBT structure" ([Chunk format](https://minecraft.wiki/w/Chunk_format)) | A reverted chunk from an older game version carries an older `DataVersion` and is re-upgraded by DataFixerUpper on load. That is the normal, supported path. **But it means a chunk reverted across a Minecraft version boundary is silently rewritten by DFU on load**, so its bytes will not match what was committed. |
-| `InhabitedTime` | "The cumulative number of ticks players have been in this chunk. Used for Regional Difficulty" (ibid.) | Reverts to an older, lower value — regional difficulty drops locally. **silent**, cosmetic for a creative build canvas |
-| `LastUpdate` | "Tick when the chunk was last saved" (ibid.) | Goes backwards. Harmless, but it is a source of spurious diffs — see §0.3 |
-| `below_zero_retrogen` | Supports subterranean regeneration for pre-1.18 chunks (ibid.) | Only relevant to worlds carried across 1.18. If present and reverted inconsistently, retrogen can re-run. MCASelector exposes a `PreventRetrogen` field ([NBT Changer](https://github.com/Querz/mcaselector/wiki/NBT-Changer)) |
-| `blending_data` | "This stores the heights to blend terrain to" at chunk boundaries, 16 doubles along the edge (ibid.) | A cross-chunk field by construction. Reverting it inconsistently produces terrain-blending seams. MCASelector exposes `ForceBlend` (ibid.) |
+| `DataVersion` | "Version of the chunk NBT structure" ([Chunk format](https://minecraft.wiki/w/Chunk_format)) | **DFU runs per chunk, driven off this field.** A stale chunk beside current-version neighbours is a fully supported configuration: `VersionedChunkStorage.updateChunkNbt` fast-paths on equality, otherwise runs the fix chain for that chunk alone and re-stamps the current version. Pure NBT→NBT, deterministic, effectively idempotent. Failure is caught and raised as `CrashReport.create(e, "Updated chunk")` — a **crash** on malformed NBT, never silent damage. **Consequence: a chunk reverted across a version boundary is rewritten by DFU on load, so its bytes will not match what was committed.** |
+| `InhabitedTime` | "The cumulative number of ticks players have been in this chunk. Used for Regional Difficulty" (ibid.) | Reverts to a lower value — fewer/weaker enchanted mob equipment, lower zombie-reinforcement rates in that chunk. **silent**, and **self-healing**: it re-accumulates while players stand there. Also constant Git noise |
+| `LastUpdate` | "Tick when the chunk was last saved" (ibid.) | Inert by itself. But `block_ticks`/`fluid_ticks` delays are serialized *relative* to world time, so reverting old tick lists makes some scheduled updates fire early or late — **visible but transient**, resolves once. Repair: drop the tick lists on revert. Also constant Git noise |
+| `below_zero_retrogen` | Supports subterranean regeneration for pre-1.18 chunks (ibid.) | **Dead data on a `full` chunk.** It is read only in the `ProtoChunk` branch of `deserialize` and consumed only by the `noise` step, so it cannot be re-triggered by any revert that keeps `Status = minecraft:full`. **Class: nothing.** MCASelector's `PreventRetrogen` strips it if you want the bytes gone ([NBT Changer](https://github.com/Querz/mcaselector/wiki/NBT-Changer)) |
+| `blending_data` | "This stores the heights to blend terrain to" at chunk boundaries, 16 doubles along the edge (ibid.) | Unlike retrogen this **is** read for both chunk types, and it is consumed by `Blender` when a *neighbouring* chunk is generated **for the first time**. So reverting it on a chunk at the worldgen frontier changes how future, not-yet-generated neighbours blend against it — a terrain seam that appears later, in a chunk you never touched. **Class: silent corruption, deferred**, and only at the frontier; inert inside fully-generated territory. MCASelector exposes `ForceBlend` (ibid.) |
 | `PostProcessing` | "A List of 16 lists that store positions of blocks that need to receive an update when a proto-chunk turns into a full chunk" (ibid.) | Irrelevant for `full` chunks |
 
 **Practical rule:** normalize `LastUpdate` (and consider `InhabitedTime`) before committing, or every
@@ -646,14 +848,20 @@ them, and a chunk may only be reverted to a commit whose mod list is registry-co
 | State | Lives where | Reverts with the chunk? | Stale effect | Repair | Cost |
 | --- | --- | --- | --- | --- | --- |
 | Blocks, palette, biomes | chunk NBT | yes | — | — | — |
-| Block entities, block/fluid ticks | chunk NBT | yes | — | — | — |
-| Heightmaps | chunk NBT | yes | nothing | derivable | free |
-| Light (`BlockLight`/`SkyLight`) | chunk NBT | yes, but neighbour-coupled | visible seams → silent spawn changes | `isLightOn = 0` on chunk + 8 neighbours | **cheap, mechanical** |
+| Block entities | chunk NBT | yes | — | — | — |
+| `block_ticks` / `fluid_ticks` | chunk NBT | yes | visible, transient (delays are relative to world time) | drop the lists on revert | free |
+| Heightmaps | chunk NBT | yes, if reverted with the blocks | **silent** if stale — spawning, lightning, snow at wrong Y | delete the `Heightmaps` compound → recomputed on load | free |
+| Light (`BlockLight`/`SkyLight`) | chunk NBT | yes, but neighbour-coupled | visible seams → silent spawn changes; **permanent** (the engine re-saves the lie as truth) | strip `isLightOn` + `starlight.light_version` on chunk **+ 8 neighbours**; or `DataVersion = 3450` | **cheap, mechanical, but no existing tool does it** |
+| `Status` (an older `full`) | chunk NBT | yes | nothing — `full` chunks never regenerate | — | free |
+| `Status` (unparseable) | chunk NBT | — | **crash** (NPE in `getChunkType`) | fix the string | — |
+| `DataVersion` (stale) | chunk NBT | yes | nothing — DFU runs per chunk, deterministic; crash only on malformed NBT | — | free |
+| `below_zero_retrogen` | chunk NBT | yes | nothing on a `full` chunk — never read | — | free |
+| `blending_data` | chunk NBT, edge-coupled | partially | **silent, deferred** — seams appear later in not-yet-generated frontier neighbours | `ForceBlend` | moderate; frontier only |
+| `.mcc` external chunk payload | `region/c.<x>.<z>.mcc` sidecar | **only if the tool knows about it** | **crash or gross visible corruption** | co-revert the sidecar | must be built in |
 | POI | `poi/*.mca` | **no** | silent (villagers, portals); tail risk of throw | `Valid = 0` → auto-rebuild from blocks | **cheap, mechanical** |
 | Entities | `entities/*.mca` | **no** | visible + dupe | none — must revert in lockstep | **cheap if bundled** |
 | Structure `starts` / `references` | chunk NBT, graph across chunks | partially — the graph desyncs | **silent**: structure-gated mob spawning silently wrong | no vanilla or third-party repair exists | **expensive — custom tooling, or design it away** |
-| Worldgen `features` spill (3×3) | neighbour chunks' blocks | no | visible seams | none — `full` never regenerates | **unrepairable; must be avoided by design** |
-| `blending_data`, `below_zero_retrogen` | chunk NBT, edge-coupled | partially | visible terrain seams | force blend / prevent retrogen | moderate, and only across 1.18 |
+| Worldgen `features` spill (3×3, `blockStateWriteRadius(1)`) | neighbour chunks' blocks | no | visible seams; no provenance is stored for who wrote a block | none — `full` never regenerates, and re-running `features` duplicates | **unrepairable; must be avoided by design** |
 | Multi-block spans (doors, double chests, beacons, portals) | split across two chunks | no | visible, sometimes silent | human inspection | **unbounded — no tooling can decide intent** |
 | Container contents | chunk NBT | yes — which is the problem | silent duplication | none | acceptable in creative only |
 | `level.dat`, `scoreboard.dat`, `raids.dat`, `random_sequences.dat`, maps, playerdata | global files | **no** | mostly benign; maps self-heal if unlocked | separate coarse-grained tier | cheap |
@@ -668,12 +876,15 @@ world-configuration decision that must be made before the world is generated.**
 
 The failure modes sort into three tiers.
 
-**Tier 1 — mechanically repairable, cheap.** Lighting and POI are the only two pieces of chunk-external
-state that are *fully derivable from blocks* and that the engine will rebuild on demand from a flag. Both
-repairs are a single byte per affected chunk (`isLightOn = 0`, `Valid = 0`) and neither needs neighbour
-analysis at revert time. Entities are not derivable, but they are cleanly separable: bundle
-`region/` + `entities/` + `poi/` for a chunk coordinate as one atomic unit and the problem disappears. **This
-tier is solved.** It costs a revert tool that touches three files and clears two flags.
+**Tier 1 — mechanically repairable, cheap.** Light, heightmaps and POI are the only chunk-external state
+that is *fully derivable from blocks* and that the engine rebuilds on demand. All three repairs are tag
+deletions: strip `isLightOn` (plus `starlight.light_version`), delete the `Heightmaps` compound, set POI
+`Valid = 0`. Entities are not derivable, but they are cleanly separable: bundle
+`region/` + `entities/` + `poi/` (plus any `.mcc` sidecar) for a chunk coordinate as one atomic unit.
+**This tier is solved in principle — but note that nothing off the shelf performs the repair.** MCASelector
+has no `isLightOn`, no light arrays and no heightmap operation; Chunky has no relight; there is no vanilla
+relight command; and `/paper fixlight` is unavailable because issue #1 rules Paper out. The project must
+write ~20 lines against an NBT library. That is the actual cost of Tier 1, and it is small.
 
 **Tier 2 — not repairable, but avoidable by design.** Structure references and worldgen `features` spill are
 genuinely expensive: `features` writes into a 3×3 chunk neighbourhood, structure membership is a graph
@@ -736,23 +947,38 @@ Two additional governance rules fall out:
 
 Not this ticket's decision, but it falls directly out of §0.3 and should be recorded:
 
-1. **Store chunks, not region files.** `.mca` is a sector-allocating, zlib-compressed, timestamp-stamping
-   container in which a one-chunk edit rewrites unrelated bytes. Cherry-picking a chunk out of a committed
-   `.mca` blob is not a Git operation. Explode to one file per chunk; treat `.mca` as a build artifact.
-2. **The revert unit is `region` + `entities` + `poi` for a chunk coordinate**, not `region` alone.
-3. **Normalize volatile fields** (`LastUpdate`, region timestamps, compression) before committing, or the
-   repo churns on every save.
+1. **Store chunks, not region files.** `.mca` is a sector-allocating, zlib-compressed, wall-clock-timestamping
+   container in which a one-chunk edit rewrites 8 KiB of header and can relocate the payload. Cherry-picking
+   a chunk out of a committed `.mca` blob is not a Git operation. Explode to one file per chunk; treat `.mca`
+   as a build artifact. Consider `region-file-compression=none` on the server so the intermediate form is
+   deterministic and delta-compressible.
+2. **The revert unit is `region` + `entities` + `poi` for a chunk coordinate**, not `region` alone — **plus
+   the `c.<x>.<z>.mcc` sidecar** when the payload exceeds 1 MiB. Bulk schematic imports make oversized
+   chunks likely, so this is not a corner case here.
+3. **Normalize volatile fields** (`LastUpdate`, `InhabitedTime`, region timestamps, compression) before
+   committing, or the repo churns on every save.
 4. **Global files are a separate coarse tier** that follows HEAD and is never partially reverted.
-5. **A revert is a transaction, not a file copy:** write the chunk triple, then clear `isLightOn` on the
-   chunk and its eight neighbours, then clear POI `Valid` on the chunk. Server stopped throughout.
+5. **A revert is a transaction, not a file copy.** Write the chunk bundle, then on the reverted chunk delete
+   `Heightmaps`, strip `isLightOn` and `starlight.light_version`, set POI `Valid = 0` and drop
+   `block_ticks`/`fluid_ticks`; then strip `isLightOn` on **all eight neighbours** too. Server stopped
+   throughout. That sequence converts every lighting and heightmap failure mode to "nothing" and leaves only
+   the irreducible cross-chunk `features` problem.
+6. **Do not store chunk NBT as Git-mergeable text.** A line-level merge that mangles `Status` produces a
+   crash, and one that truncates a light nibble array produces a crash. Chunk files should use a custom
+   merge driver or be treated as unmergeable units.
 
 ### Open questions worth a throwaway prototype
 
 - **Unknown block names in a reverted palette.** I could not find a first-party statement on current
   NeoForge/Fabric behaviour when a mod is removed between commits (drop to air / refuse to load / prompt).
   Cheap to test, and it determines how strictly the mod list must be pinned.
-- **Does the light-flag repair actually produce seam-free results across a revert?** Set `isLightOn = 0` on a
-  reverted chunk and its neighbours, load, and inspect the border. Cheap, and it validates Tier 1.
+- **Does the light-flag repair actually produce seam-free results across a revert?** Strip `isLightOn` on a
+  reverted chunk and its 8 neighbours, load, and inspect the border. Cheap, and it validates Tier 1.
+- **What does a contradictory `starlight.blocklight_state` int do at runtime?** Parsing is tolerant, so the
+  failure may be silent. Only matters if the representation ever merges below whole-chunk granularity —
+  which is itself an argument not to.
+- **Which features are idempotent on re-run?** Determines whether "lower the neighbour's `Status` and
+  re-decorate" is ever a legitimate seam repair. Assume none are until shown otherwise.
 - **Confirm structures are genuinely absent** in the chosen build-dimension configuration by inspecting
   `structures` in generated chunk NBT. This is the load-bearing assumption behind the whole verdict.
 - **Whether Immersive Portals writes dynamic-dimension config into `level.dat`** — asserted by community
@@ -761,6 +987,14 @@ Not this ticket's decision, but it falls directly out of §0.3 and should be rec
 ---
 
 ## Sources
+
+**Caveat on the source-level citations.** Mojang does not publish game source. The class bodies quoted above
+come from community re-hosts of Mojang-mapped and Yarn-mapped decompiles, which are the only practical way
+to read them; they are quoted structurally rather than trusted verbatim. Highest version verified is
+**1.21.1** (Yarn) / **1.20.4** (Mojang-mapped). **1.21.5+ behaviour is not verified** — 1.21.9 removed spawn
+chunks and reworked ticket types, and `ChunkSerializer` was renamed `SerializableChunkData`. Also note that
+the wiki's [Chunk format](https://minecraft.wiki/w/Chunk_format) page carries an `{{Update}}` banner and
+**does not document `isLightOn` at all**; that field's semantics are from source only.
 
 - [Chunk format – Minecraft Wiki](https://minecraft.wiki/w/Chunk_format)
 - [Region file format – Minecraft Wiki](https://minecraft.wiki/w/Region_file_format)
@@ -776,7 +1010,12 @@ Not this ticket's decision, but it falls directly out of §0.3 and should be rec
 - [StructureManager javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/level/StructureManager.html) · [NaturalSpawner javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/level/NaturalSpawner.html)
 - [PoiManager javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/entity/ai/village/poi/PoiManager.html) · [PoiSection javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/entity/ai/village/poi/PoiSection.html)
 - [ChunkStatus javadoc](https://nekoyue.github.io/ForgeJavaDocs-NG/javadoc/1.20.6-neoforge/net/minecraft/world/level/chunk/status/ChunkStatus.html)
-- [Starlight – TECHNICAL_DETAILS.md](https://github.com/PaperMC/Starlight/blob/fabric/TECHNICAL_DETAILS.md) · [Starlight README](https://github.com/PaperMC/Starlight)
+- [Heightmap – Minecraft Wiki](https://minecraft.wiki/w/Heightmap)
+- [Starlight – TECHNICAL_DETAILS.md](https://github.com/PaperMC/Starlight/blob/fabric/TECHNICAL_DETAILS.md) · [Starlight README](https://github.com/PaperMC/Starlight) · [Starlight `SaveUtil.java`](https://github.com/PaperMC/Starlight/blob/fabric/src/main/java/ca/spottedleaf/starlight/common/util/SaveUtil.java) · [Moonrise `SaveUtil.java`](https://github.com/Tuinity/Moonrise/blob/HEAD/src/main/java/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java)
+- Mojang-mapped 1.20.4 decompile mirror: [`ChunkStatus.java`](https://github.com/MCFireworkDev/MinecraftDeobfuscated-Mojang/blob/release/minecraft/src/net/minecraft/world/level/chunk/ChunkStatus.java) — status radii and `WorldGenRegion` write radius
+- Yarn-mapped 1.21.1 decompile mirror ([exdj158/MinecraftDeobfuscated-Yarn](https://github.com/exdj158/MinecraftDeobfuscated-Yarn), branch `snapshot`): `ChunkGenerationSteps`, `ChunkStatus`, `ChunkGenerating`, `ChunkSerializer`, `ServerLightingProvider`, `world/chunk/light/*`, `storage/RegionFile`, `storage/VersionedChunkStorage`, `datafixer/Schemas`
+- [ChunkGenerationStep javadoc (Yarn 1.21.1)](https://maven.fabricmc.net/docs/yarn-1.21.1+build.1/net/minecraft/world/chunk/ChunkGenerationStep.html)
+- [PaperMC — commands reference](https://docs.papermc.io/paper/reference/commands/) · [Chunky — commands](https://github.com/pop4959/Chunky/wiki/Commands)
 - [NeoForged docs – Data Attachments](https://docs.neoforged.net/docs/datastorage/attachments/) · [Registries](https://docs.neoforged.net/docs/concepts/registries/)
 - [NeoForge `AttachmentHolder.java`](https://raw.githubusercontent.com/neoforged/NeoForge/1.21.x/src/main/java/net/neoforged/neoforge/attachment/AttachmentHolder.java)
 - [Fabric docs – Data Attachments](https://docs.fabricmc.net/develop/data-attachments) · [`AttachmentTarget` javadoc](https://maven.fabricmc.net/docs/fabric-api-0.125.3+1.21.5/net/fabricmc/fabric/api/attachment/v1/AttachmentTarget.html) · [`AttachmentSerializingImpl.java`](https://raw.githubusercontent.com/FabricMC/fabric/1.21.4/fabric-data-attachment-api-v1/src/main/java/net/fabricmc/fabric/impl/attachment/AttachmentSerializingImpl.java)
