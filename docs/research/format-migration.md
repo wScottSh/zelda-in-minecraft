@@ -17,17 +17,24 @@ document, it is marked **[inference]** or **[low confidence]**.
    zlib output that is not guaranteed identical across JDK builds. Two independent migrations of the
    same world will not produce byte-identical output. A migration commit is therefore **not
    reproducible**, and not reviewable as a diff.
-2. **Upgrading rewrites every chunk.** There is no partial or opt-out path that keeps old chunks in
-   the old format long-term — the game upgrades each chunk the first time it loads it, so the rewrite
-   happens either all at once (`--forceUpgrade`) or trickled out unpredictably over months of play.
+2. **Upgrading rewrites every chunk older than the last format boundary — and there is no opt-out.**
+   Migration is lazy and per-chunk by default, which sounds like containment but is the opposite: the
+   rewrite is not avoided, only smeared across months of play, mixed in with real builder edits.
+   `--forceUpgrade` at least confines it to one identifiable commit (and skips already-current
+   chunks); `--recreateRegionFiles` genuinely touches everything.
 3. **The rewritten bytes do not delta-compress.** Chunk payloads are zlib-compressed; Git's delta
    heuristic operates on the stored blob content, and compressed binary defeats it. Assume a version
-   upgrade roughly **doubles** pack size, and repeats on every future upgrade.
+   upgrade roughly **doubles** pack size, and repeats on every future upgrade. This is the one cost
+   the project can actually design away, by storing uncompressed NBT (§4.2).
 4. **Pinning is viable for years but not free.** Fabric Loader is version-agnostic and old versions
    remain downloadable, but Immersive Portals — a hard dependency per issue #1 — tops out at MC
    1.21.1 while the game has since moved to year-based versions (26.1, 26.2, 26.3). Mojang has no
    published security-support policy for old versions.
-5. **A format-independent source representation exists in partial form** (Sponge Schematic v3,
+5. **Not all format changes are chunk-NBT changes, and the non-NBT ones are worse.** 1.14 added
+   `poi/`, 1.17 split out `entities/`, and 26.1 moved every dimension into a new `dimensions/` tree.
+   Those change the *set and paths of files*, which is precisely what a per-chunk repo's addressing
+   scheme is built on. A content rewrite costs storage; a path rewrite costs the mechanism.
+6. **A format-independent source representation exists in partial form** (Sponge Schematic v3,
    Amulet's "universal" format) but none of them are format-independent in the strict sense — Sponge
    v3 stores a `DataVersion` precisely because it is not — and all of them discard the derived state
    that makes a world a world (lighting, heightmaps, structure references, POI, tick queues).
@@ -100,6 +107,7 @@ may become corrupted if the world is newer."
 | 1.19 | 3105 |
 | 1.20 | 3463 |
 | 1.21 | 3953 |
+| 26.1 | 4786 |
 | 26.2 (current) | 4903 |
 
 Source: <https://minecraft.wiki/w/Data_version>
@@ -112,23 +120,69 @@ game emits a new one for every snapshot. There is no "stable format" plateau to 
 
 ### 1.4 Format-change history
 
-See the History section of <https://minecraft.wiki/w/Chunk_format>. Confirmed restructurings:
+Caveat: the History section of <https://minecraft.wiki/w/Chunk_format> carries an explicit
+maintenance banner — *"This history section is missing a significant number of changes, including
+most of the 1.13 changes, mainly the region file format."* Entries below are quoted from the wiki
+where possible; gaps are flagged.
 
-| Version | Snapshot | What changed |
-|---|---|---|
-| 1.2.1 | — | Anvil replaces McRegion (new region/chunk layout) |
-| 1.13 | 17w47a | "The Flattening": numeric block IDs → namespaced block-state palettes; e.g. `carried` + `carriedData` merged into `carriedBlockState` |
-| 1.15 | 19w36a | Biome storage goes 3D: 256 ints → 1024 ints |
-| 1.17 | 20w45a | **Entities moved out into separate region files** (`entities/`) |
-| 1.18 | 21w43a | Chunk root flattened: the `Level` wrapper removed and all fields hoisted one level up; biomes relocated into paletted section containers; world height extended |
+| Version | Snapshot | What changed | Confidence |
+|---|---|---|---|
+| Beta 1.3 | — | McRegion: chunks grouped 32×32 into `.mcr`, "to reduce disk usage by cutting down on the number of file handles Minecraft had open at once." Timestamp table added by Mojang. | high |
+| **1.2.1** | 12w07a | **Anvil.** "Chunks are now divided into 16 individual 16×16×16 block sections. Blocks, Data, BlockLight, and SkyLight arrays are now housed in individual chunk Sections." `.mcr`→`.mca`, height 128→256, block order XZY→YZX, biomes saved per column. Container (4 KiB sectors, offset+timestamp tables) unchanged. | high |
+| **1.13** | 17w47a | **The Flattening.** "Numeric block IDs no longer exist"; "numeric block metadata completely phased out in favor of block states." Section `Blocks`/`Add`/`Data` byte arrays → `Palette` (namespaced block states) + `BlockStates` (packed long array). Entity/block-entity merges: `carried`+`carriedData`→`carriedBlockState`, `Block`+`Data`→`BlockState`, etc. | palette-in-17w47a is **low** (the gap the wiki admits); the rest high |
+| 1.14 | 18w43a | "Moved light storage from chunks to a separate structure" — light becomes derived/cacheable rather than authoritative chunk data. | high |
+| 1.14 | 18w45a | `LIGHT_BLOCKING` heightmap removed. | high |
+| **1.14** | 19w11a | **POI system added** — `poi/` region files replace `villages.dat`. A new *file family*, not just a new tag. | high |
+| **1.15** | 19w36a | "The `Biomes` array in the `Level` tag for each chunk now contains 1024 integers instead of 256, allowing biomes to differ based on altitude." | high |
+| **1.16** | 20w17a | "`BlockStates` in `Sections` elements no longer contain values stretching over multiple 64-bit fields." Repacking: with 5-bit indices the array grows 320→342 longs. **Every section's block data is re-encoded.** | high |
+| 1.16 | 20w14a | Region files "now opened in synchronous mode to prevent data loss and corruption after crash." | high |
+| **1.17** | 20w45a | **Entities extracted** into a separate `entities/` region directory, "similar to POI storage." | high |
+| **1.18** | 21w39a | `Sections[].BlockStates`→`sections[].block_states.data`, `Palette`→`block_states.palette`; biomes become paletted containers at `Sections[].biomes.{palette,data}`; `CarvingMasks[]` `byte[]`→`long[]`. | high |
+| **1.18** | 21w43a | **`Level` wrapper removed**, everything hoisted: `Level.TileEntities`→`block_entities`, `Level.TileTicks`+`ToBeTicked`→`block_ticks`, `Level.LiquidTicks`+`LiquidsToBeTicked`→`fluid_ticks`, `Level.Sections`→`sections`, `Level.Structures`→`structures`. Added `yPos`, `below_zero_retrogen`, `blending_data`. Height → −64..319; **+64 added to every heightmap value**. | high |
+| 1.20.2 | 23w32a | Mob effects stop using numeric IDs; ~8 tag renames in effect data. | high |
+| 1.20.5 | 24w04a | **LZ4** region compression (type 4) added, selectable in `server.properties`; 24w05a adds type 127 (custom). | high |
+| 1.21 | 24w21a | `Attributes`→`attributes`, modifier `UUID`+`Name`→ single `id`, `Operation` int→string. | high |
+| 1.21.2 | 24w39a | Container `Lock`→`lock`, now a compound item-predicate. | high |
+| 1.21.5 | 25w07a/25w09a | Many block-entity fields no longer preserved on removal; defaults changed. | high |
+| **26.1** | snapshot 6 | **Level-directory restructure** — see §1.5. | medium |
 
-Source: <https://minecraft.wiki/w/Chunk_format> (History)
+Sources: <https://minecraft.wiki/w/Chunk_format>, <https://minecraft.wiki/w/Anvil_file_format>,
+<https://minecraft.wiki/w/Region_file_format>, <https://minecraft.wiki/w/Java_Edition_17w47a>,
+<https://minecraft.wiki/w/Java_Edition_20w17a>,
+<https://minecraft.wiki/w/Java_Edition_1.14/Development_versions>,
+<https://minecraft.wiki/w/Point_of_Interest_format>, <https://minecraft.wiki/w/Java_Edition_1.18>
 
-The important pattern: **1.13 and 1.18 were not additive.** They moved and renamed the top-level
-structure of every chunk. Under a per-chunk repo, either of those is a commit in which every file's
-content is unrecognizably different from its parent — no textual or structural diff of any value.
-1.17's entity split is worse in a different way: it changes the *set of files*, not just their
-contents.
+Three distinct classes of change, each with a different blast radius in a per-chunk repo:
+
+1. **Content re-encoding** (1.13 flattening, 1.16 repacking, 1.18 paletted biomes) — every file's bytes
+   change. Diff is worthless but the file set is stable.
+2. **Structural rename** (1.18's `Level` removal) — every file's *shape* changes.
+3. **File-set change** (1.14 POI, 1.17 entities, 26.1 directories) — files appear, disappear, or move.
+   This is the one that also breaks path-addressing, which is what a per-chunk repo is built on.
+
+A commonly-repeated claim that 1.14 changed biome storage appears to be **wrong** — that was
+1.15/19w36a. **[the agent found no primary changelog entry for a 1.14 biome change]**
+
+### 1.5 The 26.1 level-directory restructure — the worst case for a path-addressed repo
+
+Per <https://minecraft.wiki/w/Java_Edition_level_format>, the 2026 drop moved dimensions into a
+`dimensions/` tree:
+
+- `DIM-1` → `dimensions/minecraft/the_nether`; `DIM1` → `dimensions/minecraft/the_end`
+- The Overworld's `region/`, `entities/`, `poi/` move into their own dimension directory
+- `data/` contents become namespaced (`data/minecraft/...`); player data moves to `players/`;
+  `resources.zip` → `resourcepacks/`
+- `level.dat`'s `Player` tag replaced by `singleplayer_uuid`; dragon-fight, wandering-trader,
+  boss-event, weather, scheduled-event, gamerule, and worldgen data split into separate `.dat` files
+
+**[medium confidence — from the level-format page's history summary; the agent could not find the
+corresponding snapshot changelog entries]**
+
+This is not a chunk-NBT change at all, and yet **it is arguably the most damaging kind of change for
+this project**: every chunk's *path* changes. Git may or may not detect these as renames (rename
+detection is heuristic and defaults are tuned for far fewer files), and a per-chunk repo's entire
+addressing scheme — the thing cherry-pick-a-chunk depends on — is defined by path.
+**[inference]**
 
 ---
 
@@ -136,40 +190,94 @@ contents.
 
 ### 2.1 Default is lazy, per-chunk, on load
 
-The game applies its DataFixerUpper fixes to a chunk when that chunk is loaded, if the chunk's
-`DataVersion` is behind the game's. Chunks that are never loaded are never upgraded — a world can sit
-half-migrated indefinitely.
+Each chunk carries its own `DataVersion` (§1.3). When a chunk is read and its DataVersion is behind
+the game's, the DataFixerUpper pipeline runs the chain of fixes from that chunk's version up to
+current, and the chunk is written back at the new version. **A world with old chunks is fully
+playable without any full-world pass.** Unvisited chunks stay at the old version indefinitely, and a
+single region file can legitimately hold chunks at many different DataVersions.
 
-Sources: <https://minecraft.wiki/w/DataFixerUpper> (note: this wiki page is an explicit stub and
-does not document load-time application); the lazy-on-load behavior is corroborated by the
-[Optimize world](https://minecraft.fandom.com/wiki/Optimize_world) page and server-operator
-documentation. **[medium confidence — the wiki's DFU page is incomplete]**
+Sources: <https://minecraft.wiki/w/Data_version> (per-chunk `DataVersion` in the chunk NBT root),
+<https://minecraft.wiki/w/DataFixerUpper> (stub page — does not itself document load-time
+application), <https://minecraft.wiki/w/World_Options>.
 
-### 2.2 Eager migration: `Optimize World` / `--forceUpgrade`
+### 2.2 Eager migration: three different flags with three different blast radii
 
-- Single-player: the world-selection screen offers **Optimize World**, which upgrades every chunk in
-  one pass rather than waiting for players to walk to them.
-  (<https://minecraft.fandom.com/wiki/Optimize_world>)
-- Dedicated server: **`--forceUpgrade`** "forces upgrades of all chunks in the world to the chunk
-  data formatting of the selected server version on server restart" — available on 1.13+ servers.
-- **`--eraseCache`** additionally erases cached derived data for the world "including light levels
-  and biomes, among other things" — available on 1.14+ servers.
+**Single-player — Optimize World** (<https://minecraft.wiki/w/World_Options>; `Optimize_world`
+redirects there). Reached from the world-selection Edit menu. Added in **1.13 Pre-release 10**.
+It will "upgrade the level data of the world to the latest format," after which "a world is no longer
+compatible with previous level formats." Options offered: *Erase cached data*, *Create backup and
+load* (backup to `.minecraft/backups/`), *I know what I'm doing!*, *Cancel*.
 
-Source: <https://xgamingserver.com/blog/optional-minecraft-server-startup-parameters-in-xgamingserver-panel/>
-**[secondary source; the flags themselves are standard and long-documented, but this citation is not
-first-party]**
+**Crucial nuance, and a correction to the obvious assumption:**
 
-**So: migration can be done incrementally (that is the default), but incrementality buys nothing
-here.** In a version-controlled world the incremental path is strictly worse: instead of one
-whole-repo commit you get an unbounded series of partial commits, each mixing genuine builder edits
-with format churn, spread over the entire time anyone plays the world. The rewrite is not avoided,
-only smeared. **[inference]**
+> "Chunks generated in 1.19 or later are skipped, as they use the current format. The rest of the
+> chunks are reformatted."
 
-### 2.3 Downgrade
+So Optimize World / `--forceUpgrade` does **not** touch every chunk — it skips chunks already at the
+current format and reports upgraded/skipped/total counts separately. The blast radius is "every chunk
+older than the last format boundary," not "every chunk." **[high confidence — direct quote]**
 
-There is no supported downgrade path. DFU fixes are one-directional rewrite rules from an older
-schema to a newer one (<https://github.com/Mojang/DataFixerUpper> — Schema + DataFix are described
-purely as forward rewrite rules). Third-party downgrade exists only via converters (§5).
+**Dedicated server** (<https://minecraft.wiki/w/Tutorial:Setting_up_a_Java_Edition_server>; also
+`java -jar server.jar --help`):
+
+| Flag | Effect |
+|---|---|
+| `--forceUpgrade` | "Optimize the world by upgrading the level data to the latest format." Covers `region/`, `entities/`, `poi/`. |
+| `--eraseCache` | "Erase cached data like light levels and biome data, which must then be regenerated." |
+| `--recreateRegionFiles` | Like `--forceUpgrade` but "rewrites all the chunks independently of whether they have been upgraded, creating fresh and defragmented region files." Added ~1.20.5 alongside the LZ4 compression option; required after changing region compression in `server.properties`. |
+| `--safeMode` | "Ensure the server only loads the vanilla data pack." |
+
+One-shot flags; you remove them after a single run.
+
+`--recreateRegionFiles` is the genuinely-every-chunk operation. Note that **changing the region
+compression setting alone forces it** — meaning a purely operational config change, not a version
+upgrade, can also produce a whole-repo rewrite. **[inference]**
+
+**A secondary but well-argued source** — [madelinemiller.dev on `--forceUpgrade`](https://madelinemiller.dev/blog/minecraft-server-forceupgrade/),
+by a Paper contributor — argues against routine force-upgrading on the grounds that lazy upgrade is
+fast enough and that a force upgrade "is guaranteed to affect every single chunk in the world,"
+maximizing exposure to any DFU bug in that release. **[secondary]**
+
+### 2.3 Can migration be incremental? Yes — and that is worse, not better
+
+Incremental *is* the default (§2.1). But in a version-controlled world the incremental path is
+strictly worse than the atomic one: instead of one identifiable whole-repo commit you get an
+unbounded series of partial commits, each mixing genuine builder edits with format churn, spread
+across the entire lifetime of the world. The rewrite is not avoided, only smeared — and smeared in a
+way that makes it impossible to tell, from any single commit, whether a chunk changed because someone
+built something or because someone walked past it. **[inference]**
+
+For a project whose core mechanism is per-chunk cherry-pick rollback, that is the more corrosive
+failure mode of the two.
+
+### 2.4 Downgrade
+
+Not supported. The game's own warning, quoted at
+<https://minecraft.wiki/w/Tutorial:Downgrading_a_world>:
+
+> "Downgrading a world is not supported. This world was last played in version [X]; you are on
+> version [Y]. Downgrading a world could cause corruption — we cannot guarantee that it will load or
+> work."
+
+There are no downward datafixers — DFU Schemas and DataFixes are forward rewrite rules only
+(<https://github.com/Mojang/DataFixerUpper>). Documented consequences of attempting it: blocks,
+items, entities, enchantments, effects, biomes and advancements absent from the target version are
+removed; chunk wiping; inventory loss; hard chunk borders; biomes replaced (typically with plains).
+**The damage is permanent even if you subsequently re-upgrade.** (The wiki page is itself banner-
+flagged as unsupported by Mojang.)
+
+**Bearing on rollback across a format boundary.** This is the sharpest finding for issue #1's core
+mechanism. Cherry-picking a pre-upgrade chunk blob into a post-upgrade world reintroduces a chunk
+with a stale `DataVersion`. Two things follow:
+
+1. The game will lazily re-fix it on next load, so the restored chunk is **silently rewritten again**
+   and will not match what was cherry-picked.
+2. Cherry-picking a *newer* chunk into an older world is the downgrade case, with the corruption
+   warning above.
+
+So rollback across a format boundary is not an identity operation in either direction.
+**[inference — follows directly from §2.1 plus the quoted downgrade warning; untested, and worth a
+prototype ticket]**
 
 **Bearing on cherry-pick rollback (issue #1's core mechanism):** once the repo crosses a format
 boundary, cherry-picking a pre-upgrade chunk blob back into a post-upgrade world reintroduces a chunk
@@ -178,20 +286,37 @@ is *silently rewritten again* and will not match what was cherry-picked. Rollbac
 boundary is therefore not an identity operation. **[inference — this follows directly from lazy
 on-load fixing in §2.1, but has not been empirically tested; worth a prototype ticket]**
 
-### 2.4 Is upgrading lossless?
+### 2.5 Is upgrading lossless?
 
-Not unconditionally.
+No. It is best-effort, with several documented loss channels.
 
-- **`--eraseCache` explicitly destroys** light levels and other cached data, which must then be
-  recomputed. That is by design and is routinely recommended alongside `--forceUpgrade` to fix
-  lighting artifacts after an upgrade — which is itself evidence that upgrades commonly leave
-  lighting wrong. (same source as §2.2) **[secondary]**
-- **Modded blocks.** Nothing in vanilla DFU knows how to fix a mod's chunk data or its block IDs
-  across the Flattening. This is a known category of loss but is not documented by Mojang.
-  **[low confidence — no primary source found; flagged as a gap]**
-- **`blending_data`** exists in the modern chunk root specifically to record 1.18 world-height
-  blending state (<https://minecraft.wiki/w/Chunk_format>), i.e. the 1.17→1.18 upgrade adds
-  *new derived state* that did not exist before and cannot be recomputed from the old world alone.
+1. **Cache erasure is loss by design.** `--eraseCache` / the Optimize-World checkbox erases "data
+   like light levels and biome data, which must then be regenerated"
+   (<https://minecraft.wiki/w/World_Options>). On a 1.15+ world that means biomes get regenerated
+   *from the current generator*, which can visibly change biomes in a world whose generator has since
+   changed. This is the standard prescribed fix for post-upgrade lighting artifacts — which is itself
+   evidence that upgrades routinely leave lighting wrong.
+2. **The Flattening and modded/unknown blocks.** DFU only carries vanilla mappings. Blocks from a
+   namespace the running version does not recognize have no fix rule and are dropped. This is why
+   the modded ecosystem needed third-party tooling (Monument Data Fix, midas-silver/shiftmca,
+   mcaselector's NBT Changer). **[low confidence — no primary Mojang statement found; well-attested
+   community knowledge only]**
+3. **1.18 height extension and blending.** Old chunks are *extended* from 0..255 to −64..319 rather
+   than regenerated. The −64..0 band is filled by `below_zero_retrogen`, and `blending_data`
+   (edge-height doubles plus `min_section`/`max_section`) smooths the join to newly generated
+   terrain; every heightmap value gains +64. So the 1.17→1.18 upgrade **synthesizes new state that
+   did not exist before and cannot be derived from the old world alone.** Documented failure modes:
+   [MC-239878](https://bugs.mojang.com/browse/MC-239878) "Blending does not work with worlds from old
+   1.18 snapshots" and [MC-244776](https://bugs.mojang.com/browse/MC-244776) "1.18 Chunk Blending
+   does not blend…". **[titles only — bugs.mojang.com serves a JS shell and could not be fetched;
+   issue bodies unverified]**
+4. **One-way ratchet.** Optimize World's own confirmation states the world "is no longer compatible
+   with previous level formats," and it offers a backup precisely because the operation is
+   irreversible and unguaranteed.
+5. **Snapshot / experimental worlds are the worst case.** MC-239878 is exactly this: worlds from
+   *old 1.18 snapshots* don't blend. Snapshot DataVersions are intermediate and their DFU rules can
+   be revised before release — meaning a world touched by a snapshot may have no correct upgrade path
+   at all. **[medium confidence]**
 
 ---
 
@@ -423,7 +548,9 @@ Source: <https://minecraft.wiki/w/Java_Edition_version_history>;
 wiki version-history page]**
 
 A faster release cadence means **more format-boundary events per year**, which directly multiplies
-the §4 cost if the project tracks upstream.
+the §4 cost if the project tracks upstream. And the very first year-based drop, 26.1, shipped the
+level-directory restructure in §1.5 — the path-rewriting class of change, which is the most damaging
+one for this repo topology.
 
 ### 5.2 Mod loader: not the constraint
 
@@ -456,22 +583,31 @@ each new mod adopted narrows the viable version window from both ends. **[infere
 
 ### 5.4 Security
 
-- Mojang publishes **no support-lifecycle policy** for old versions. **[gap — none found]**
-- The Log4Shell precedent (CVE-2021-44228) is the one data point, and it is **encouraging**. Per
-  Mojang's official notice, a fix was pushed for **all client versions 1.8 and newer**, and
-  server-side remediation was published for every version back to 1.7:
-  - 1.18 → upgrade to 1.18.1
-  - 1.17 → JVM arg `-Dlog4j2.formatMsgNoLookups=true`
-  - 1.12–1.16.5 → supplied config file plus `-Dlog4j.configurationFile=log4j2_112-116.xml`
-  - 1.7–1.11.2 → supplied config file plus `-Dlog4j.configurationFile=log4j2_17-111.xml`
+- Mojang publishes **no support-lifecycle policy** for old versions — no LTS, no security-patch
+  guarantee, no EOL table. Fixes land in the newest release; anything older is expected to upgrade.
+  **[gap — searched minecraft.net help articles, nothing found]**
+- The Log4Shell response (CVE-2021-44228, Dec 2021) is the one concrete data point, and read
+  carefully it is **less reassuring than it first appears**. Mojang fixed the shipping release
+  (1.18.1) and pushed a launcher-side client mitigation described as covering 1.8 and newer — but for
+  older *servers* it did **not** backport patched binaries. It published manual mitigations:
+  - 1.17.x → JVM arg `-Dlog4j2.formatMsgNoLookups=true`
+  - 1.12–1.16.5 → supplied log4j2 config XML plus `-Dlog4j.configurationFile=log4j2_112-116.xml`
+  - 1.7–1.11.2 → a different supplied config plus its own arg
+  - 1.7.10 and older were not vulnerable
 
-  Source: <https://www.minecraft.net/en-us/article/important-message--security-vulnerability-java-edition>
-  (also mirrored at <https://help.minecraft.net/hc/en-us/articles/4416199399693>). **[the article did
-  not load directly within the fetch timeout; these details are from search extraction of that
-  article's text — high confidence but re-verify before quoting.]**
+  Source: <https://www.minecraft.net/en-us/article/important-message--security-vulnerability-java-edition>,
+  corroborated by <https://purpurmc.org/docs/purpur/log4j/> and
+  <https://multimc.org/posts/log4j-remote-execution.html>. **[the Mojang article timed out on
+  repeated fetch attempts; details reconstructed from search extraction plus these third-party docs —
+  exact wording is low confidence, the pattern is high confidence.]**
 
-  Read carefully, this is *precedent, not policy*: Mojang chose to remediate a catastrophic RCE on
-  ancient versions, but published no commitment to do so again.
+  The pattern to plan against: **Mojang patches the current version and hands old versions a config
+  workaround.** That is precedent, not policy.
+- **The Java runtime floor moves forward unilaterally**, and this is the closest thing to a stated
+  policy: Java 17+ required since 1.18 Pre-release 2, **Java 25 required for 26.1**
+  (<https://minecraft.wiki/w/Tutorial:Update_Java>) — explicitly because older JDKs stop receiving
+  public security updates. A pinned old Minecraft is also pinned to an old JDK, and the JDK has its
+  own, faster-moving EOL clock that Mojang does not control. **[inference on the last sentence]**
 - A pinned, self-hosted, two-person server with a known player set is a materially smaller attack
   surface than a public one, which changes the risk calculus but does not remove it. **[inference]**
 
@@ -543,5 +679,9 @@ These are empirical and want a prototype ticket, not more reading:
    apply a simulated format change, and measure pack growth after `git gc --aggressive` under each.
 3. **Test §2.3's rollback claim.** Cherry-pick a pre-upgrade chunk into a post-upgrade world, load it,
    and see whether the resulting bytes match what was committed.
-4. Confirm the Log4Shell back-patch scope (§5.4) from the first-party article.
+4. Confirm the Log4Shell back-patch scope (§5.4) from the first-party article (it timed out here).
 5. Establish whether light recomputation at chunk boundaries is order-sensitive (§3.4).
+6. **Confirm the 26.1 level-directory restructure (§1.5) against snapshot changelogs**, and test
+   whether Git rename-detects a full `region/` → `dimensions/minecraft/overworld/region/` move at
+   millions-of-files scale, or records it as delete-all + add-all.
+7. Read MC-239878 / MC-244776 bodies (§2.5) — Jira was not machine-fetchable; a browser is needed.
